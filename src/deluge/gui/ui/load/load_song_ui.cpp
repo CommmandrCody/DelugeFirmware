@@ -333,13 +333,29 @@ uint8_t LoadSongUI::loadFromHost(char const* fileName) {
 	if (performingLoad || getCurrentUI() == this) {
 		return 5;
 	}
+	String path;
+	path.set("SONGS/");
+	if (path.concatenate(fileName) != Error::NONE || !StorageManager::fileExists(path.get())) {
+		return 1;
+	}
+	// THE LOAD SCREEN FIRST (1.3.150), exactly as a press of LOAD opens it and as the power-up load does (deluge.cpp).
+	// 1.3.149 went straight to performLoad() from whatever screen was up; performLoad() tears the old song down while
+	// it yields to the other tasks, and getCurrentUI() is then still that screen (nullifyUIs() keeps it as
+	// lastUIBeforeNullifying). From a clip view, its renders read the clip being deleted: Cody, 2026-11-29, loading
+	// from Clip view "locks up the delly". With this browser as the current UI - the one that knows a load is under way
+	// - nothing draws from the old song, as with every load the Deluge has always done.
+	if (!openUI(this)) {
+		return 7; // opened() could not read the folder and has closed itself
+	}
 	outputTypeToLoad = OutputType::NONE;
 	currentDir.set("SONGS");
 	if (arrivedInNewFolder(1, fileName, "SONGS") != Error::NONE || recencyMode || fileIndexSelected == -1) {
+		exitAction();
 		return 7;
 	}
 	FileItem* item = getCurrentFileItem();
 	if (item == nullptr || item->isFolder || !item->filename.equalsCaseIrrespective(fileName)) {
+		exitAction();
 		return 1; // the browser lands on the nearest name when the exact one is missing
 	}
 	const bool playing = playbackHandler.isEitherClockActive();

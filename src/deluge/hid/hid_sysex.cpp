@@ -10,6 +10,7 @@
 #include "gui/ui/sound_editor.h" // Chroma (0x4A): which menu item is current
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
+#include "gui/views/session_view.h" // Chroma (0x4E 11): enter a track's clip as a tap does
 #include "gui/views/view.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
@@ -21,6 +22,7 @@
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
 #include "memory/general_memory_allocator.h"
+#include "model/clip/clip_minder.h"                  // Chroma (0x4E 11): SONG first, from inside a clip
 #include "model/clip/instrument_clip.h"              // Chroma (0x48): keyboardState.currentLayout
 #include "model/drum/midi_drum.h"                    // Chroma (0x58): a MIDI row's channel and note
 #include "model/drum/non_audio_drum.h"               // Chroma (0x58): a gate row's channel
@@ -2720,6 +2722,7 @@ void HIDSysex::sendKeyboardColumnsIfChanged(bool force) {
 //         3 track USB routing (value, value2 = mask)    a = track, b = hash of the track's name
 //         4 a Features setting (value)                  a, b = the setting's 14-bit name hash
 //         5 pad brightness (value 1-25)                 a, b unused
+//         11 open a track (1.3.153)                    a = track, b = hash of its name; 9 = not from this screen
 // <result>  0 applied   1 no such track or setting   2 that track is not the one the host meant   3 bad request
 //
 // THE NAME GUARD. A track is addressed by its position, and positions move when tracks are added, deleted or
@@ -2732,6 +2735,96 @@ void HIDSysex::sendKeyboardColumnsIfChanged(bool force) {
 //
 // TWO SETTINGS ARE NOT OFFERED: the develop-sysex key and the emulated display. One opens the instrument to
 // firmware loading and the other can take its physical display away; neither is a host's to flip.
+// OPEN A TRACK (0x4E command 11, 1.3.153): the request, kept until routine() has carried it out or given up.
+static bool trackOpenOwed = false;
+static bool trackOpenStepped = false; // SONG has been pressed on the way (the request started inside a clip)
+static uint8_t trackOpenIndex = 0;
+static uint8_t trackOpenHash = 0;
+static uint32_t trackOpenUntil = 0;
+
+/// The clip a track shows in song view: the one it has active, or else its first. Null for a track with none there.
+static Clip* clipForTrack(Output* output) {
+	if (output == nullptr || currentSong == nullptr) {
+		return nullptr;
+	}
+	Clip* active = output->getActiveClip();
+	Clip* first = nullptr;
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		if (clip->output != output) {
+			continue;
+		}
+		if (clip == active) {
+			return clip;
+		}
+		if (first == nullptr) {
+			first = clip;
+		}
+	}
+	return first;
+}
+
+/// The track at a position, if it is still the one the host meant (the same 7-bit name hash as the mixer's guard).
+static Output* trackAt(uint8_t index, uint8_t hash) {
+	Output* output = (currentSong != nullptr) ? currentSong->firstOutput : nullptr;
+	for (uint8_t n = 0; output != nullptr && n < index; n++) {
+		output = output->next;
+	}
+	if (output == nullptr) {
+		return nullptr;
+	}
+	uint32_t h = 2166136261u;
+	const char* name = output->name.get();
+	for (int32_t k = 0; name != nullptr && name[k] != 0 && k < 12; k++) {
+		const uint8_t c = (uint8_t)name[k] & 0x7f;
+		h = (h ^ ((c >= 32) ? c : '?')) * 16777619u;
+	}
+	return ((uint8_t)((h ^ (h >> 7) ^ (h >> 14) ^ (h >> 21)) & 0x7f) == hash) ? output : nullptr;
+}
+
+/// Song view, or inside a clip, with nothing open on top and nothing animating: where opening a track can happen.
+static bool trackOpenPossibleNow() {
+	UI* root = getRootUI();
+	return getCurrentUI() == root && currentUIMode == UI_MODE_NONE && !loadSongUI.isLoadingSong()
+	       && (root == &sessionView || (root != nullptr && root->toClipMinder() != nullptr));
+}
+
+/// One step of an open, from routine(). Waits while an animation runs; gives up after three seconds.
+static void serviceTrackOpen() {
+	if (!trackOpenOwed || sdRoutineLock) {
+		return;
+	}
+	if ((int32_t)(AudioEngine::audioSampleTimer - trackOpenUntil) >= 0) {
+		trackOpenOwed = false;
+		return;
+	}
+	Clip* clip = clipForTrack(trackAt(trackOpenIndex, trackOpenHash));
+	if (clip == nullptr) {
+		trackOpenOwed = false; // the track went away, or changed name, since it was asked for
+		return;
+	}
+	UI* root = getRootUI();
+	if (getCurrentUI() != root || currentUIMode != UI_MODE_NONE) {
+		return; // an animation (or a menu) is up: wait
+	}
+	if (root == &sessionView) {
+		sessionView.transitionToViewForClip(clip); // exactly what a tap on the clip does
+		trackOpenOwed = false;
+		return;
+	}
+	ClipMinder* minder = (root != nullptr) ? root->toClipMinder() : nullptr;
+	if (minder != nullptr && !trackOpenStepped) {
+		if (getCurrentClip() == clip) {
+			trackOpenOwed = false; // already in it
+			return;
+		}
+		trackOpenStepped = true;
+		minder->transitionToArrangerOrSession(); // what SONG does; the next step enters the clip once it has landed
+		return;
+	}
+	trackOpenOwed = false; // the arranger, or SONG did not reach song view: stop rather than guess
+}
+
 void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 	// data[0] = 0x02 (HID), data[1] = 0x4E, then seq, a, b, what, value, [value2]
 	const uint8_t seq = (len >= 3) ? (data[2] & 0x7f) : 0;
@@ -2745,7 +2838,7 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 		const uint8_t what = data[5] & 0x7f;
 		const uint8_t value = data[6] & 0x7f;
 
-		if (what <= 3) {
+		if (what <= 3 || what == 11) {
 			Output* output = (currentSong != nullptr) ? currentSong->firstOutput : nullptr;
 			for (uint8_t n = 0; output != nullptr && n < a; n++) {
 				output = output->next;
@@ -2780,7 +2873,27 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 					output->usbRouting = (uint16_t)((((uint16_t)value << 7) | (data[7] & 0x7f)) & UsbRoute::ALL);
 					result = 0;
 				}
-				tracksChanged = (result == 0);
+				else if (what == 11) {
+					// OPEN A TRACK (1.3.153). Cody, 2026-11-29: "can we change the selection on the app after loading
+					// the track selection and have the delly reflect it?" Only RECORDED here (this runs inside "check
+					// usb midi"); routine() does what the hands do - from song view, enter the track's clip as a tap on
+					// it does; from inside a clip, SONG first, then that. Refused when it cannot happen from here.
+					if (clipForTrack(output) == nullptr) {
+						result = 1; // a track with no clip in song view (arrangement only): nothing to open
+					}
+					else if (!trackOpenPossibleNow()) {
+						result = 9; // a menu or browser is open, or the arranger is up
+					}
+					else {
+						trackOpenIndex = a;
+						trackOpenHash = b;
+						trackOpenStepped = false;
+						trackOpenUntil = AudioEngine::audioSampleTimer + 3 * kSampleRate;
+						trackOpenOwed = true;
+						result = 0;
+					}
+				}
+				tracksChanged = (result == 0 && what <= 3);
 			}
 		}
 		else if (what == 4) {
@@ -3139,6 +3252,7 @@ void HIDSysex::routine() {
 		}
 		songLoadOwed = false;
 	}
+	serviceTrackOpen(); // 1.3.153: a track the host asked to open
 	if (transportOwed >= 0) {
 		const bool wantPlaying = transportOwed == 1;
 		transportOwed = -1;

@@ -873,10 +873,17 @@ uint32_t buildNextPacket(uint8_t* buffer) {
 		healthResyncs = healthResyncs + 1;
 	}
 
-	// Not enough for a full packet: silence rather than a runt, and the audio waits in the ring for the next one.
+	// Not enough for a full packet: silence rather than a runt, AND REFILL BEFORE GOING ON (1.3.152). Cody,
+	// 2026-11-29: "when I first start playing the audio crackles, it smooths out though ... can we pre buffer?"
+	// Measured the same day: after a hiccup the lead sat at 15-90 frames for ~11 s and this branch ran 1-7 times a
+	// second - one silent packet each time, then straight back to a near-empty ring, so the next packet ran dry too:
+	// a run of clicks until the slow trim below had rebuilt the lead. Now the first dry packet un-primes the stream,
+	// so it waits in silence (the priming branch above) until the full lead is back, exactly as at the start of a
+	// stream: one short gap (~12 ms) instead of seconds of crackle. Counted once per refill, not per silent packet.
 	if (available < frames) {
 		memset(buffer, 0, frames * kFrameBytes);
 		healthUnderruns = healthUnderruns + 1;
+		primed = false;
 		return frames;
 	}
 

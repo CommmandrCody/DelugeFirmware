@@ -136,6 +136,19 @@ void ChordMemColumn::readFromFile(Deserializer& reader) {
 					reader.match('}'); // note value object
 					reader.match('}'); // note box
 				}
+				else if (!strcmp(tagName, "name")) {
+					// 1.3.151: Chroma firmware c1.3.41 wrote each slot's chord name as <name v="G#" />. The generic
+					// skip below lost its place on it and the next read froze the Deluge with E365 - proven 2026-11-29
+					// on Cody's "Misunderstood": the same file without that one line loads. Read it the way a <note> is
+					// read (its attribute value consumed, then the two closes) and drop it: the name is worked out from
+					// the notes now (nameHeldChord).
+					reader.match('{');
+					while (*(tagName = reader.readNextTagOrAttributeName())) {
+						reader.readTagOrAttributeValue();
+					}
+					reader.match('}'); // name value object
+					reader.match('}'); // name box
+				}
 				else {
 					reader.exitTag();
 				}

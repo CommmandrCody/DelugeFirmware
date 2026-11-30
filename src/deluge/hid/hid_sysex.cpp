@@ -20,6 +20,7 @@
 #include "hid/sample_frame.h" // Chroma (0x55): the packing of the sample in focus
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
+#include "io/midi/midi_follow.h" // Chroma (1.3.155): MIDI Follow settings from a host
 #include "io/midi/sysex.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/clip_minder.h"                  // Chroma (0x4E 11): SONG first, from inside a clip
@@ -73,6 +74,7 @@ constexpr int32_t kDeviceSongNameMax = 40; // 1.3.149: the longest song name 0x4
 // slider has been still for 2 s so a drag does not write flash at every step. Cody: "set the brightness of the pads as
 // a default so I don't have to keep dropping the brightness to min".
 static bool brightnessNeedsSaving = false;
+static bool midiFollowNeedsSaving = false; // 1.3.155: MIDIFollow.XML written from routine(), never inside the handler
 static uint32_t brightnessSaveAt = 0;
 // 1.3.143: a host asked to play (1) or stop (0); routine() presses PLAY if the Deluge is not already there. -1:
 // nothing.
@@ -2333,7 +2335,7 @@ void HIDSysex::sendDeviceStateIfChanged(bool force) {
 	if (lastHidCable == nullptr) {
 		return;
 	}
-	uint8_t msg[7 + 3 + RuntimeFeatureSettingType::MaxElement * 3 + 2 + 2 + kDeviceSongNameMax + 1];
+	uint8_t msg[7 + 3 + RuntimeFeatureSettingType::MaxElement * 3 + 2 + 2 + kDeviceSongNameMax + 2 + 1];
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -2437,6 +2439,16 @@ void HIDSysex::sendDeviceStateIfChanged(bool force) {
 			const uint8_t c = (uint8_t)songName[k] & 0x7f;
 			put((c >= 32) ? c : '?');
 		}
+	}
+	// MIDI FOLLOW (1.3.155), after the song: <channel A> <takeover>. Channel A is the one a host's knobs reach: 0-15,
+	// 16/17 an MPE zone, 7F unassigned (follow off). Takeover is JUMP 0 / PICKUP 1 / SCALE 2 / RELATIVE 3; anything
+	// but JUMP makes a host's value wait for a sweep through the current one. Cody, 2026-11-30: "adjust the MIDI
+	// follow here, I want the user to be able to prevent the menu dive".
+	{
+		const int32_t ch =
+		    midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)].channelOrZone;
+		put((ch >= 0 && ch <= 17) ? (uint8_t)ch : 0x7f);
+		put((uint8_t)util::to_underlying(midiEngine.midiTakeover) & 0x7f);
 	}
 
 	static uint32_t lastHash = 0;
@@ -3037,6 +3049,29 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				}
 			}
 		}
+		else if (what == 14) {
+			// MIDI FOLLOW CHANNEL A (1.3.155): 0-15, or 127 to unassign (follow off). From any device, as a host
+			// cannot name itself in the Deluge's device list. Written to SETTINGS/MIDIFollow.XML from routine(), as
+			// leaving the menu does; reported back in 0x4D.
+			if (value <= 15 || value == 127) {
+				LearnedMIDI& a = midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)];
+				a.channelOrZone = (value == 127) ? MIDI_CHANNEL_NONE : value;
+				a.cable = nullptr;
+				midiFollowNeedsSaving = true;
+				result = 0;
+				deviceChanged = true;
+			}
+		}
+		else if (what == 15) {
+			// MIDI TAKEOVER (1.3.155): 0 JUMP, 1 PICKUP, 2 SCALE, 3 RELATIVE - SETTINGS > MIDI > TAKEOVER. Saved with
+			// the other settings from routine(); reported back in 0x4D.
+			if (value < kNumMIDITakeoverModes) {
+				midiEngine.midiTakeover = static_cast<MIDITakeoverMode>(value);
+				usbSettingsNeedSaving = true;
+				result = 0;
+				deviceChanged = true;
+			}
+		}
 		else if (what == 10) {
 			// PLAY OR STOP (1.3.143). Cody, 2026-11-27: "I want a play pause button in the tool at the top". 1 play,
 			// 0 stop - never a toggle, so a repeated message or a press on the Deluge itself in between cannot turn it
@@ -3311,6 +3346,10 @@ void HIDSysex::routine() {
 	if (usbSettingsNeedSaving && !sdRoutineLock) {
 		usbSettingsNeedSaving = false;
 		FlashStorage::writeSettings();
+	}
+	if (midiFollowNeedsSaving && !sdRoutineLock) {
+		midiFollowNeedsSaving = false;
+		midiFollow.writeDefaultsToFile();
 	}
 	// 1.3.149: a song a host asked for (0x56). Checked again here: the player may have opened a menu since. While the
 	// Deluge plays, performLoad() waits for the launch, and these pushes wait with it.

@@ -2966,6 +2966,77 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				}
 			}
 		}
+		else if (what == 12) {
+			// THE DEFAULT KEYBOARD LAYOUT (1.3.154), the layout a new track opens in: the value 0x4D reports, and
+			// only what SETTINGS > DEFAULTS > UI > KEYBOARD > LAYOUT offers (Isomorphic, In-Key, Piano), so the
+			// menu never opens on a value it cannot show. Cody, 2026-11-29: "default keyboard layout is not settable
+			// yet". Saved from routine(), like brightness; reported back through 0x4D.
+			if (value <= util::to_underlying(KeyboardLayoutType::KeyboardLayoutTypePiano)) {
+				FlashStorage::defaultKeyboardLayout = static_cast<KeyboardLayoutType>(value);
+				usbSettingsNeedSaving = true;
+				result = 0;
+				deviceChanged = true;
+			}
+		}
+		else if (what == 13) {
+			// A MIDI TRACK'S OUTPUT CHANNEL (1.3.154), 0-15, addressed like a mixer command (position and name hash).
+			// What turning SELECT on a MIDI track does, landed on one channel: the song keeps every MIDI track's
+			// channel + suffix pair unique, so the plain channel is used when it is free, else its first free suffix
+			// (the Deluge's "1A", "1B"...), else it is refused with 1 (no free slot). Cody, 2026-11-29: "midi channel
+			// in routing should be selectable". Reported back through 0x49.
+			Output* output = (currentSong != nullptr) ? currentSong->firstOutput : nullptr;
+			for (uint8_t n = 0; output != nullptr && n < a; n++) {
+				output = output->next;
+			}
+			if (output == nullptr) {
+				result = 1;
+			}
+			else {
+				uint32_t h = 2166136261u;
+				const char* name = output->name.get();
+				for (int32_t k = 0; name != nullptr && name[k] != 0 && k < 12; k++) {
+					const uint8_t c = (uint8_t)name[k] & 0x7f;
+					h = (h ^ ((c >= 32) ? c : '?')) * 16777619u;
+				}
+				if ((uint8_t)((h ^ (h >> 7) ^ (h >> 14) ^ (h >> 21)) & 0x7f) != b) {
+					result = 2;
+				}
+				else if (output->type != OutputType::MIDI_OUT || value > 15) {
+					result = 3;
+				}
+				else {
+					MIDIInstrument* midi = static_cast<MIDIInstrument*>(output);
+					if (midi->getChannel() == value) {
+						result = 0; // already there
+					}
+					else {
+						const int32_t oldChannel = midi->getChannel();
+						midi->setChannel(-1); // out of the way while looking, as Song does
+						int32_t suffix = -1;
+						while (suffix < 26
+						       && currentSong->getInstrumentFromPresetSlot(OutputType::MIDI_OUT, value, suffix, nullptr,
+						                                                   nullptr, false)
+						              != nullptr) {
+							suffix++;
+						}
+						if (suffix >= 26) {
+							midi->setChannel(oldChannel);
+							result = 1;
+						}
+						else {
+							midi->setChannel(oldChannel); // back, so its notes stop on the channel they started on
+							if (midi->getActiveClip() && playbackHandler.isEitherClockActive()) {
+								midi->getActiveClip()->expectNoFurtherTicks(currentSong);
+							}
+							midi->setChannel(value);
+							midi->channelSuffix = suffix;
+							result = 0;
+							tracksChanged = true;
+						}
+					}
+				}
+			}
+		}
 		else if (what == 10) {
 			// PLAY OR STOP (1.3.143). Cody, 2026-11-27: "I want a play pause button in the tool at the top". 1 play,
 			// 0 stop - never a toggle, so a repeated message or a press on the Deluge itself in between cannot turn it

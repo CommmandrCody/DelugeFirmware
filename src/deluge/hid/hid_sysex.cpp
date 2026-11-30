@@ -41,7 +41,9 @@
 #include "modulation/params/param.h"         // Chroma (0x4B): which parameters make up a sound
 #include "modulation/params/param_manager.h" // Chroma (0x4B)
 #include "modulation/params/param_set.h" // Chroma (0x4B)                       // Chroma: resync — read the live key/scale to push on handshake
-#include "playback/playback_handler.h" // Chroma: transport push - is it running, and where
+#include "playback/mode/arrangement.h" // Chroma (1.3.157): no clip launch while the arrangement plays
+#include "playback/mode/session.h" // Chroma (1.3.157): clip launch as the status pad does it // Chroma: transport push - is it running, and where
+#include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/usb_audio_stream.h"   // Chroma (0x5B): the stream's own counters
 #include "processing/sound/sound_drum.h"           // Chroma (0x4B): a kit row's name
@@ -156,6 +158,7 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 		sendEffectsIfChanged(true);
 		sendMidiInputsIfChanged(true);
 		sendTrackSendsIfChanged(true);
+		sendClipStatesIfChanged(true);
 		return;
 	}
 	// first three bytes are already used, next is command
@@ -2358,6 +2361,85 @@ void HIDSysex::sendTrackSendsIfChanged(bool force) {
 	}
 	msg[countAt] = (uint8_t)n;
 	hash = (hash ^ (uint8_t)n) * 16777619u;
+	// 1.3.157: after the tracks, THE SONG'S OWN reverb amount - the whole mix's send into the shared reverb, the gold
+	// knob in song view (7F with no song). Cody, 2026-11-30: a MIX SEND on the REVERB strip.
+	{
+		uint8_t s = 0x7f;
+		if (currentSong != nullptr && currentSong->paramManager.containsAnyMainParamCollections()) {
+			const int32_t v =
+			    computeCurrentValueForStandardMenuItem(currentSong->paramManager.getUnpatchedParamSet()->getValue(
+			        deluge::modulation::params::UNPATCHED_REVERB_SEND_AMOUNT));
+			s = (uint8_t)((v < 0) ? 0 : ((v > kMaxMenuValue) ? kMaxMenuValue : v));
+		}
+		msg[i++] = s;
+		hash = (hash ^ s) * 16777619u;
+	}
+	static uint32_t lastHash = 0;
+	static bool everSent = false;
+	if (!force && everSent && hash == lastHash) {
+		return;
+	}
+	lastHash = hash;
+	everSent = true;
+	msg[i++] = 0xf7;
+	lastHidCable->sendSysex(msg, i);
+}
+
+// Chroma (0x5C, 1.3.157): THE SONG'S SESSION CLIPS, in the song's own clip order (the order song view lists them).
+//
+//   F0 00 21 7B 01 02 5C <count> count x (<track> <state>) F7
+//
+//   track  the clip's track as a position in the track list (0x49 order), 7F if it has none
+//   state  bit0 active (playing, or will play when PLAY is pressed), bit1 armed (waiting for the launch point to start
+//          or stop), bit2 soloing
+// At most 48 clips. Cody, 2026-11-30: "we could also make a clip dormant or active" - the read half, before the launch.
+static int32_t outputPosition(Output* output) {
+	int32_t n = 0;
+	for (Output* o = (currentSong != nullptr) ? currentSong->firstOutput : nullptr; o != nullptr; o = o->next, n++) {
+		if (o == output) {
+			return n;
+		}
+	}
+	return -1;
+}
+
+void HIDSysex::sendClipStatesIfChanged(bool force) {
+	if (lastHidCable == nullptr) {
+		return;
+	}
+	constexpr int32_t kMaxClips = 48;
+	uint8_t msg[7 + 1 + kMaxClips * 2 + 1];
+	int32_t i = 0;
+	msg[i++] = 0xf0;
+	msg[i++] = 0x00;
+	msg[i++] = 0x21;
+	msg[i++] = 0x7b;
+	msg[i++] = 0x01;
+	msg[i++] = 0x02;
+	msg[i++] = SysEx::SysexCommands::ClipStates;
+	const int32_t countAt = i++;
+	uint32_t hash = 2166136261u;
+	int32_t n = 0;
+	if (currentSong != nullptr) {
+		const int32_t total = currentSong->sessionClips.getNumElements();
+		for (int32_t c = 0; c < total && n < kMaxClips; c++, n++) {
+			Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+			const int32_t pos = (clip != nullptr) ? outputPosition(clip->output) : -1;
+			const uint8_t track = (pos < 0 || pos > 126) ? 0x7f : (uint8_t)pos;
+			uint8_t state = 0;
+			if (clip != nullptr) {
+				state |= currentSong->isClipActive(clip) ? 1 : 0;
+				state |= (clip->armState != ArmState::OFF) ? 2 : 0;
+				state |= clip->soloingInSessionMode ? 4 : 0;
+			}
+			msg[i++] = track;
+			msg[i++] = state;
+			hash = (hash ^ track) * 16777619u;
+			hash = (hash ^ state) * 16777619u;
+		}
+	}
+	msg[countAt] = (uint8_t)n;
+	hash = (hash ^ (uint8_t)n) * 16777619u;
 	static uint32_t lastHash = 0;
 	static bool everSent = false;
 	if (!force && everSent && hash == lastHash) {
@@ -2913,6 +2995,7 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 	bool deviceChanged = false;
 	bool midiInputsChanged = false;
 	bool sendsChanged = false;
+	bool clipsChanged = false;
 	if (len >= 7) {
 		const uint8_t a = data[3] & 0x7f;
 		const uint8_t b = data[4] & 0x7f;
@@ -3184,6 +3267,107 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				}
 			}
 		}
+		else if (what == 17) {
+			// LAUNCH OR STOP A CLIP (1.3.157): exactly a press of its status pad in song view
+			// (Session::toggleClipStatus), so the Deluge's own launch timing and solo rules apply - stopped: it is
+			// marked to play with PLAY; playing: it arms for the launch point. value bit0 = instant (as SHIFT + the
+			// pad: now, mid-bar). a = the clip's position in the song's clips (0x5C order), b = its track's position,
+			// refused (2) if they disagree. Refused (9) while the arrangement plays: song view's pads do nothing then
+			// either.
+			Clip* clip = nullptr;
+			if (currentSong != nullptr && a < currentSong->sessionClips.getNumElements()) {
+				clip = currentSong->sessionClips.getClipAtIndex(a);
+			}
+			if (clip == nullptr) {
+				result = 1;
+			}
+			else if (outputPosition(clip->output) != (int32_t)b) {
+				result = 2;
+			}
+			else if (playbackHandler.isEitherClockActive() && currentPlaybackMode == &arrangement) {
+				result = 9;
+			}
+			else {
+				int32_t clipIndex = a;
+				session.toggleClipStatus(clip, &clipIndex, (value & 1) != 0, 0);
+				result = 0;
+				clipsChanged = true;
+			}
+		}
+		else if (what == 18) {
+			// THE SONG'S REVERB AMOUNT (1.3.157), 0-50: the whole mix's send into the shared reverb, set as turning the
+			// gold knob on the song does; reported at the end of 0x5A.
+			if (currentSong != nullptr && value <= kMaxMenuValue) {
+				char modelStackMemory[MODEL_STACK_MAX_SIZE];
+				ModelStackWithThreeMainThings* stack =
+				    currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory);
+				ModelStackWithAutoParam* param =
+				    stack->getUnpatchedAutoParamFromId(deluge::modulation::params::UNPATCHED_REVERB_SEND_AMOUNT);
+				if (param != nullptr && param->autoParam != nullptr) {
+					param->autoParam->setCurrentValueInResponseToUserInput(computeFinalValueForStandardMenuItem(value),
+					                                                       param);
+					result = 0;
+					sendsChanged = true;
+				}
+			}
+		}
+		else if (what == 19 || what == 20) {
+			// THE ARPEGGIATOR of the sound in focus (1.3.157): 19 = its preset (0 OFF, 1 UP, 2 DOWN, 3 BOTH, 4 RANDOM,
+			// 5 WALK, 6 CUSTOM), 20 = octaves 1-8. As the arp menu does it: switching it on or off ends the notes
+			// sounding first, a preset rewrites the settings it implies, and the arp restarts. A synth track's arp
+			// lives with its clip, a kit row's with the row. Reported back in 0x59. Cody, 2026-11-30: "arp yes".
+			Clip* clip = selectedClip();
+			Sound* sound = nullptr;
+			ArpeggiatorSettings* arp = nullptr;
+			bool isDrum = false;
+			if (clip != nullptr && clip->type == ClipType::INSTRUMENT && clip->output != nullptr) {
+				if (clip->output->type == OutputType::SYNTH) {
+					sound = static_cast<SoundInstrument*>(clip->output);
+					arp = sound->getArpSettings(static_cast<InstrumentClip*>(clip));
+				}
+				else if (clip->output->type == OutputType::KIT) {
+					Kit* kit = static_cast<Kit*>(clip->output);
+					if (kit->selectedDrum != nullptr && kit->selectedDrum->type == DrumType::SOUND) {
+						sound = static_cast<SoundDrum*>(kit->selectedDrum);
+						arp = sound->getArpSettings(nullptr);
+						isDrum = true;
+					}
+				}
+			}
+			const bool ok =
+			    (what == 19) ? (value <= util::to_underlying(ArpPreset::CUSTOM)) : (value >= 1 && value <= 8);
+			if (arp == nullptr) {
+				result = 1;
+			}
+			else if (!ok) {
+				result = 3;
+			}
+			else if (what == 20) {
+				arp->numOctaves = value;
+				result = 0;
+			}
+			else {
+				const ArpPreset preset = static_cast<ArpPreset>(value);
+				if ((arp->mode == ArpMode::OFF || preset == ArpPreset::OFF) && clip->isActiveOnOutput()) {
+					if (isDrum) {
+						static_cast<SoundDrum*>(sound)->killAllVoices();
+					}
+					else {
+						char modelStackMemory[MODEL_STACK_MAX_SIZE];
+						ModelStackWithSoundFlags* stack =
+						    setupModelStackWithThreeMainThingsButNoNoteRow(modelStackMemory, currentSong, sound, clip,
+						                                                   &clip->paramManager)
+						        ->addSoundFlags();
+						sound->allNotesOff(stack, sound->getArp());
+						sound->reassessRenderSkippingStatus(stack);
+					}
+				}
+				arp->preset = preset;
+				arp->updateSettingsFromCurrentPreset();
+				arp->flagForceArpRestart = true;
+				result = 0;
+			}
+		}
 		else if (what == 10) {
 			// PLAY OR STOP (1.3.143). Cody, 2026-11-27: "I want a play pause button in the tool at the top". 1 play,
 			// 0 stop - never a toggle, so a repeated message or a press on the Deluge itself in between cannot turn it
@@ -3250,6 +3434,9 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 	}
 	if (sendsChanged) {
 		sendTrackSendsIfChanged();
+	}
+	if (clipsChanged) {
+		sendClipStatesIfChanged();
 	}
 	cable.sendSysex(reply, sizeof(reply));
 	if (tracksChanged) {
@@ -3519,6 +3706,7 @@ void HIDSysex::routine() {
 	flushGoldKnobs();               // a knob value held back by the 40 ms gap
 	sendMidiInputsIfChanged();      // a learn on the Deluge redraws nothing a host can count on
 	sendTrackSendsIfChanged();      // a reverb send turned on the Deluge redraws nothing a host can count on
+	sendClipStatesIfChanged();      // a clip launched, armed or stopped (by a pad, a MIDI command or the launch point)
 }
 
 static int32_t buildPadFrame(uint8_t* raw) {

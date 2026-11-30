@@ -91,6 +91,7 @@ void flushGoldKnobs();
 /// Chroma (0x5D): the MIDI channel each track listens on, in track-list order. De-duped.
 void sendMidiInputsIfChanged(bool force = false);
 void sendTrackSendsIfChanged(bool force = false); // Chroma 0x5A (1.3.156)
+void sendClipStatesIfChanged(bool force = false); // Chroma 0x5C (1.3.157)
 // Chroma complete-sync WRITE direction: a host (CT/Companion) sends a voicing-mod (0x44); the Deluge applies it to
 // its OWN held chord and re-broadcasts 0x43, so every surface stays in sync. The MIDI-receive context only stashes
 // it in a one-slot inbox; the Harmonic layout drains it on the UI/graphics thread (where re-voicing + broadcast run

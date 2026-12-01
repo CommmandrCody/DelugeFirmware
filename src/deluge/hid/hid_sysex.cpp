@@ -24,6 +24,7 @@
 #include "io/midi/midi_follow.h" // Chroma (1.3.155): MIDI Follow settings from a host
 #include "io/midi/sysex.h"
 #include "memory/general_memory_allocator.h"
+#include "model/action/action_logger.h"            // Chroma (1.3.161): a velocity set from a host is undoable
 #include "model/clip/clip_minder.h"                // Chroma (0x4E 11): SONG first, from inside a clip
 #include "model/clip/instrument_clip.h"            // Chroma (0x48): keyboardState.currentLayout
 #include "model/drum/midi_drum.h"                  // Chroma (0x58): a MIDI row's channel and note
@@ -3491,6 +3492,49 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				session.armSection(a, kInternalButtonPressLatency);
 				result = 0;
 				clipsChanged = true;
+			}
+		}
+		else if (what == 22) {
+			// A STEP'S VELOCITY (1.3.161): set the velocity of the note(s) starting on Clip view's pad x = a (0-15),
+			// y = b (0-7, bottom row first), value 1-127 - as holding the pad and turning does
+			// (changeNotesAcrossAllScreens, so a clip's corresponding notes on other screens follow), as one undoable
+			// edit. Refused (9) outside Clip view, (1) when no note starts there. Cody, 2026-12-01: "I should also be
+			// able to update it from the app".
+			Clip* clip = (currentSong != nullptr) ? getCurrentClip() : nullptr;
+			const uint32_t zoom = (currentSong != nullptr) ? currentSong->xZoom[NAVIGATION_CLIP] : 0;
+			if (currentSong == nullptr || getCurrentUI() != &instrumentClipView || clip == nullptr
+			    || clip->type != ClipType::INSTRUMENT || zoom == 0) {
+				result = 9;
+			}
+			else if (a >= kDisplayWidth || b >= kDisplayHeight || value < 1 || value > 127) {
+				result = 3;
+			}
+			else {
+				InstrumentClip* ic = static_cast<InstrumentClip*>(clip);
+				char modelStackMemory[MODEL_STACK_MAX_SIZE];
+				ModelStackWithTimelineCounter* modelStack =
+				    currentSong->setupModelStackWithCurrentClip(modelStackMemory);
+				ModelStackWithNoteRow* rowStack = ic->getNoteRowOnScreen(b, modelStack);
+				NoteRow* row = (rowStack != nullptr) ? rowStack->getNoteRowAllowNull() : nullptr;
+				const int32_t scroll = currentSong->xScroll[NAVIGATION_CLIP];
+				const int32_t from = ((scroll < 0) ? 0 : scroll) + (int32_t)(a * zoom);
+				result = 1;
+				if (row != nullptr) {
+					Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::NOT_ALLOWED);
+					int32_t k = row->notes.search(from, GREATER_OR_EQUAL);
+					Note* note = row->notes.getElement(k);
+					while (note != nullptr && note->pos < from + (int32_t)zoom) {
+						const int32_t change = (int32_t)value - (int32_t)note->getVelocity();
+						if (change != 0) {
+							row->changeNotesAcrossAllScreens(note->pos, rowStack, action,
+							                                 CORRESPONDING_NOTES_ADJUST_VELOCITY, change);
+						}
+						result = 0;
+						k++;
+						note = row->notes.getElement(k);
+					}
+					actionLogger.closeAction(ActionType::NOTE_EDIT);
+				}
 			}
 		}
 		else if (what == 10) {

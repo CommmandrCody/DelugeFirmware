@@ -10,7 +10,8 @@
 #include "gui/ui/sound_editor.h" // Chroma (0x4A): which menu item is current
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
-#include "gui/views/session_view.h" // Chroma (0x4E 11): enter a track's clip as a tap does
+#include "gui/views/instrument_clip_view.h" // Chroma (1.3.159): the clip grid report
+#include "gui/views/session_view.h"         // Chroma (0x4E 11): enter a track's clip as a tap does
 #include "gui/views/view.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
@@ -159,6 +160,7 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 		sendMidiInputsIfChanged(true);
 		sendTrackSendsIfChanged(true);
 		sendClipStatesIfChanged(true);
+		sendClipGridIfChanged(true);
 		return;
 	}
 	// first three bytes are already used, next is command
@@ -2463,6 +2465,70 @@ void HIDSysex::sendClipStatesIfChanged(bool force) {
 	lastHidCable->sendSysex(msg, i);
 }
 
+// Chroma (0x5F, 1.3.159): THE CLIP GRID - what Clip view is showing, so a host can name its rows and say its zoom.
+//
+//   F0 00 21 7B 01 02 5F <kind> [8 x <rowNote> <zoom:4> <scroll:4> <barLength:4>] F7
+//
+//   kind       0 not in Clip view (nothing follows); 1 a note clip (synth, MIDI, CV); 2 a kit (rows are drums)
+//   rowNote    the note each of the 8 rows plays, bottom row first, 0-127; 7F none (a kit, or off the scale)
+//   zoom       ticks per pad (the Deluge's xZoom for Clip view), 28 bits as 4 x 7, high first
+//   scroll     the tick at the grid's left edge, 28 bits
+//   barLength  ticks per bar, 28 bits - a host says 1/16 when barLength / zoom is 16
+// Cody, 2026-12-01: "the note names and zoom level should be indicated in this view".
+void HIDSysex::sendClipGridIfChanged(bool force) {
+	if (lastHidCable == nullptr) {
+		return;
+	}
+	uint8_t msg[7 + 1 + kDisplayHeight + 12 + 1];
+	int32_t i = 0;
+	msg[i++] = 0xf0;
+	msg[i++] = 0x00;
+	msg[i++] = 0x21;
+	msg[i++] = 0x7b;
+	msg[i++] = 0x01;
+	msg[i++] = 0x02;
+	msg[i++] = SysEx::SysexCommands::ClipGrid;
+	uint32_t hash = 2166136261u;
+	auto put = [&](uint8_t b) {
+		msg[i++] = b & 0x7f;
+		hash = (hash ^ b) * 16777619u;
+	};
+	auto put28 = [&](uint32_t v) {
+		put((v >> 21) & 0x7f);
+		put((v >> 14) & 0x7f);
+		put((v >> 7) & 0x7f);
+		put(v & 0x7f);
+	};
+	Clip* clip = (currentSong != nullptr) ? getCurrentClip() : nullptr;
+	const bool inClipView = currentSong != nullptr && getCurrentUI() == &instrumentClipView && clip != nullptr
+	                        && clip->type == ClipType::INSTRUMENT && clip->output != nullptr;
+	if (!inClipView) {
+		put(0);
+	}
+	else {
+		const bool kit = clip->output->type == OutputType::KIT;
+		put(kit ? 2 : 1);
+		InstrumentClip* ic = static_cast<InstrumentClip*>(clip);
+		for (int32_t y = 0; y < kDisplayHeight; y++) {
+			const int32_t n = kit ? -1 : ic->getYNoteFromYDisplay(y, currentSong);
+			put((n < 0 || n > 127) ? 0x7f : (uint8_t)n);
+		}
+		const int32_t scroll = currentSong->xScroll[NAVIGATION_CLIP];
+		put28(currentSong->xZoom[NAVIGATION_CLIP]);
+		put28((uint32_t)((scroll < 0) ? 0 : scroll));
+		put28(currentSong->getBarLength());
+	}
+	static uint32_t lastHash = 0;
+	static bool everSent = false;
+	if (!force && everSent && hash == lastHash) {
+		return;
+	}
+	lastHash = hash;
+	everSent = true;
+	msg[i++] = 0xf7;
+	lastHidCable->sendSysex(msg, i);
+}
+
 // The 14-bit hash a host names a Features setting by: FNV-1a over the name it is stored under on the card.
 // Positions in the settings enum move between firmware builds; the stored name does not.
 static uint16_t settingNameHash(std::string_view name) {
@@ -3735,6 +3801,7 @@ void HIDSysex::routine() {
 	sendMidiInputsIfChanged();      // a learn on the Deluge redraws nothing a host can count on
 	sendTrackSendsIfChanged();      // a reverb send turned on the Deluge redraws nothing a host can count on
 	sendClipStatesIfChanged();      // a clip launched, armed or stopped (by a pad, a MIDI command or the launch point)
+	sendClipGridIfChanged();        // Clip view scrolled or zoomed, or left
 }
 
 static int32_t buildPadFrame(uint8_t* raw) {

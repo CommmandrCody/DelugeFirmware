@@ -83,30 +83,31 @@ enum SysexCommands : uint8_t {
 	SampleState = 0x55,     // Chroma: outbound - the sample in focus: file, repeat mode, start, end and loop.
 	HeldChord = 0x57,       // Chroma: outbound - the chord being held on the keyboard, named as the display names it.
 	MidiInputs = 0x5D,      // Chroma: outbound - the MIDI channel each track listens on (its learned input).
-	ClipStates = 0x5C,      // Chroma: outbound - the song's session clips: track, active, armed, soloing (1.3.157).
-	TrackSends = 0x5A,      // Chroma: outbound - each track's reverb send, 0-50 as its menu shows it (1.3.156).
-	PadDelta = 0x5E,        // Chroma: outbound - only the pads that changed since the last grid sent (1.3.134).
-	KitRows = 0x58,         // Chroma: outbound - every row of the current kit: name, kind, muted, selected.
-	Effects = 0x59,         // Chroma: outbound - the effects of the sound in focus: delay, reverb, mod FX, EQ, arp...
-	Health = 0x5B,          // Chroma: outbound - once a second: is the USB audio stream really sending.
-	SoundState = 0x4B,      // Chroma: outbound sound push - the sound in focus as the instrument holds it: engine,
-	                        // oscillator types, both filters, four envelopes and four LFOs. A host draws the
-	                        // sound from this instead of from its own copy of a patch.
-	MenuContext = 0x4A,     // Chroma: outbound menu-context push - which menu is open, the entries the player
-	                        // can reach and where the cursor is. 0x45 says only "the sound editor"; this
-	                        // is what lets a host follow the instrument through its own menus.
-	TrackState = 0x49,      // Chroma: outbound track-list push - every track in the song, with its name,
-	                        // colour, USB audio routing and mute/solo/armed state. The Cockpit could
-	                        // previously only learn where a track goes over USB by walking into that
-	                        // track's menu, one at a time, on a four-character display.
-	                        //
-	                        // READ-ONLY, deliberately and for now. Setting a track property from the host
-	                        // would be the SECOND inbound message this instrument has ever had (0x44 is
-	                        // the first and only), and a track property is persistent song state rather
-	                        // than a momentary gesture - so "last write wins" is not obviously the right
-	                        // rule the way it is for a chord. Read first; the write is a separate
-	                        // decision with its own conflict rule.
-	Pong = 0x7F             // Pong reply
+	ClipGrid = 0x5F,   // Chroma: outbound - Clip view: each row's note, the zoom, the scroll, the bar length (1.3.159).
+	ClipStates = 0x5C, // Chroma: outbound - the song's session clips: track, active, armed, soloing (1.3.157).
+	TrackSends = 0x5A, // Chroma: outbound - each track's reverb send, 0-50 as its menu shows it (1.3.156).
+	PadDelta = 0x5E,   // Chroma: outbound - only the pads that changed since the last grid sent (1.3.134).
+	KitRows = 0x58,    // Chroma: outbound - every row of the current kit: name, kind, muted, selected.
+	Effects = 0x59,    // Chroma: outbound - the effects of the sound in focus: delay, reverb, mod FX, EQ, arp...
+	Health = 0x5B,     // Chroma: outbound - once a second: is the USB audio stream really sending.
+	SoundState = 0x4B, // Chroma: outbound sound push - the sound in focus as the instrument holds it: engine,
+	                   // oscillator types, both filters, four envelopes and four LFOs. A host draws the
+	                   // sound from this instead of from its own copy of a patch.
+	MenuContext = 0x4A, // Chroma: outbound menu-context push - which menu is open, the entries the player
+	                    // can reach and where the cursor is. 0x45 says only "the sound editor"; this
+	                    // is what lets a host follow the instrument through its own menus.
+	TrackState = 0x49,  // Chroma: outbound track-list push - every track in the song, with its name,
+	                    // colour, USB audio routing and mute/solo/armed state. The Cockpit could
+	                    // previously only learn where a track goes over USB by walking into that
+	                    // track's menu, one at a time, on a four-character display.
+	                    //
+	                    // READ-ONLY, deliberately and for now. Setting a track property from the host
+	                    // would be the SECOND inbound message this instrument has ever had (0x44 is
+	                    // the first and only), and a track property is persistent song state rather
+	                    // than a momentary gesture - so "last write wins" is not obviously the right
+	                    // rule the way it is for a chord. Read first; the write is a separate
+	                    // decision with its own conflict rule.
+	Pong = 0x7F         // Pong reply
 };
 
 } // namespace SysEx

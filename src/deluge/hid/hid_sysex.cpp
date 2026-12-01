@@ -2408,7 +2408,7 @@ void HIDSysex::sendClipStatesIfChanged(bool force) {
 		return;
 	}
 	constexpr int32_t kMaxClips = 48;
-	uint8_t msg[7 + 1 + kMaxClips * 2 + 1];
+	uint8_t msg[7 + 1 + kMaxClips * 3 + kMaxNumSections * 3 + 1];
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -2432,11 +2432,23 @@ void HIDSysex::sendClipStatesIfChanged(bool force) {
 				state |= (clip->armState != ArmState::OFF) ? 2 : 0;
 				state |= clip->soloingInSessionMode ? 4 : 0;
 			}
+			// 1.3.158: the clip's SECTION, 0-23 - the Deluge's scenes: launching a section launches every clip in it.
+			const uint8_t section = (clip != nullptr && clip->section < kMaxNumSections) ? clip->section : 0x7f;
 			msg[i++] = track;
 			msg[i++] = state;
+			msg[i++] = section;
 			hash = (hash ^ track) * 16777619u;
 			hash = (hash ^ state) * 16777619u;
+			hash = (hash ^ section) * 16777619u;
 		}
+	}
+	// 1.3.158: then the 24 section colours as the Deluge draws them (defaultClipSectionColours), 7 bits a channel - so
+	// a host colours its scene launchers from the instrument, not from a copy of its table that could drift.
+	for (int32_t s = 0; s < kMaxNumSections; s++) {
+		const RGB c = defaultClipSectionColours[s];
+		msg[i++] = c.r >> 1;
+		msg[i++] = c.g >> 1;
+		msg[i++] = c.b >> 1;
 	}
 	msg[countAt] = (uint8_t)n;
 	hash = (hash ^ (uint8_t)n) * 16777619u;
@@ -3366,6 +3378,22 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				arp->updateSettingsFromCurrentPreset();
 				arp->flagForceArpRestart = true;
 				result = 0;
+			}
+		}
+		else if (what == 21) {
+			// LAUNCH A SECTION (1.3.158) - the Deluge's scene: exactly a press of the section pad in song view
+			// (Session::armSection), so its launch timing applies. a = the section, 0-23. Refused (9) while the
+			// arrangement plays. Cody, 2026-11-30: "the scene launchers launch variations from one row to the next".
+			if (a >= kMaxNumSections || currentSong == nullptr) {
+				result = 3;
+			}
+			else if (playbackHandler.isEitherClockActive() && currentPlaybackMode == &arrangement) {
+				result = 9;
+			}
+			else {
+				session.armSection(a, kInternalButtonPressLatency);
+				result = 0;
+				clipsChanged = true;
 			}
 		}
 		else if (what == 10) {

@@ -2483,7 +2483,7 @@ void HIDSysex::sendClipGridIfChanged(bool force) {
 	if (lastHidCable == nullptr) {
 		return;
 	}
-	uint8_t msg[7 + 1 + kDisplayHeight + 12 + kDisplayHeight * kDisplayWidth + 1];
+	uint8_t msg[7 + 1 + kDisplayHeight + 12 + 2 * kDisplayHeight * kDisplayWidth + 1];
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -2547,6 +2547,32 @@ void HIDSysex::sendClipGridIfChanged(bool force) {
 			}
 			for (int32_t x = 0; x < kDisplayWidth; x++) {
 				put(vel[x]);
+			}
+		}
+		// 1.3.162: then each step's PROBABILITY, 8 x 16 the same way: 1-20 (5% steps) for the note starting there,
+		// 0 where none starts.
+		for (int32_t y = 0; y < kDisplayHeight; y++) {
+			uint8_t prob[kDisplayWidth] = {0};
+			NoteRow* row = (zoom > 0) ? ic->getNoteRowOnScreen(y, currentSong) : nullptr;
+			if (row != nullptr) {
+				const int32_t count = row->notes.getNumElements();
+				for (int32_t k = 0; k < count; k++) {
+					Note* note = row->notes.getElement(k);
+					if (note == nullptr || note->pos < left) {
+						continue;
+					}
+					const int32_t x = (note->pos - left) / (int32_t)zoom;
+					if (x >= kDisplayWidth) {
+						break;
+					}
+					if (prob[x] == 0) {
+						const int32_t pv = note->getProbability() & 0x7f;
+						prob[x] = (uint8_t)((pv < 1) ? 1 : ((pv > kNumProbabilityValues) ? kNumProbabilityValues : pv));
+					}
+				}
+			}
+			for (int32_t x = 0; x < kDisplayWidth; x++) {
+				put(prob[x]);
 			}
 		}
 	}
@@ -3534,6 +3560,86 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 						note = row->notes.getElement(k);
 					}
 					actionLogger.closeAction(ActionType::NOTE_EDIT);
+				}
+			}
+		}
+		else if (what == 23 || what == 24 || what == 25) {
+			// CLIP VIEW FROM A HOST (1.3.162; Cody, 2026-12-01: "set steps - touch to place at the zoom level, or right
+			// click to set note params ... also let me set the zoom level here").
+			//   23  a tap on step pad x = a, y = b: exactly the pad pressed and let go
+			//   (InstrumentClipView::editPadAction),
+			//       so an empty square gets a note at the zoom's length and a note is removed, as on the Deluge.
+			//   24  zoom: value 0 in (half the time per pad), 1 out (double) - as SHIFT + the horizontal knob does,
+			//   with
+			//       the same limits, the Deluge's own zoom animation and its zoom readout.
+			//   25  the probability of the note(s) starting on pad (a, b): value 1-20 (5% to 100%), one undoable edit.
+			// Refused (9) outside Clip view.
+			Clip* clip = (currentSong != nullptr) ? getCurrentClip() : nullptr;
+			const uint32_t zoom = (currentSong != nullptr) ? currentSong->xZoom[NAVIGATION_CLIP] : 0;
+			if (currentSong == nullptr || getCurrentUI() != &instrumentClipView || clip == nullptr
+			    || clip->type != ClipType::INSTRUMENT || zoom == 0) {
+				result = 9;
+			}
+			else if (what == 23) {
+				if (a >= kDisplayWidth || b >= kDisplayHeight) {
+					result = 3;
+				}
+				else {
+					instrumentClipView.editPadAction(true, b, a, zoom);
+					instrumentClipView.editPadAction(false, b, a, zoom);
+					result = 0;
+				}
+			}
+			else if (what == 24) {
+				if (value > 1) {
+					result = 3;
+				}
+				else {
+					const uint32_t oldZoom = zoom;
+					const uint32_t newZoom = (value == 0) ? (oldZoom >> 1) : (oldZoom << 1);
+					const uint32_t maxZoom = instrumentClipView.getMaxZoom();
+					if ((value == 0 && oldZoom <= 3)
+					    || (value == 1 && oldZoom >= std::min<uint32_t>(maxZoom * 16, kMaxZoom))) {
+						result = 1; // at the limit
+					}
+					else {
+						currentSong->xZoom[NAVIGATION_CLIP] = newZoom;
+						const int32_t newScroll = currentSong->xScroll[NAVIGATION_CLIP]
+						                          / (int32_t)(newZoom * kDisplayWidth)
+						                          * (int32_t)(newZoom * kDisplayWidth);
+						instrumentClipView.initiateXZoom(value == 0 ? -1 : 1, newScroll, oldZoom);
+						instrumentClipView.displayZoomLevel();
+						result = 0;
+					}
+				}
+			}
+			else {
+				if (a >= kDisplayWidth || b >= kDisplayHeight || value < 1 || value > kNumProbabilityValues) {
+					result = 3;
+				}
+				else {
+					InstrumentClip* ic = static_cast<InstrumentClip*>(clip);
+					char modelStackMemory[MODEL_STACK_MAX_SIZE];
+					ModelStackWithTimelineCounter* modelStack =
+					    currentSong->setupModelStackWithCurrentClip(modelStackMemory);
+					ModelStackWithNoteRow* rowStack = ic->getNoteRowOnScreen(b, modelStack);
+					NoteRow* row = (rowStack != nullptr) ? rowStack->getNoteRowAllowNull() : nullptr;
+					const int32_t scroll = currentSong->xScroll[NAVIGATION_CLIP];
+					const int32_t from = ((scroll < 0) ? 0 : scroll) + (int32_t)(a * zoom);
+					result = 1;
+					if (row != nullptr) {
+						Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::NOT_ALLOWED);
+						int32_t k = row->notes.search(from, GREATER_OR_EQUAL);
+						Note* note = row->notes.getElement(k);
+						while (note != nullptr && note->pos < from + (int32_t)zoom) {
+							row->changeNotesAcrossAllScreens(note->pos, rowStack, action,
+							                                 CORRESPONDING_NOTES_SET_PROBABILITY, value);
+							result = 0;
+							k++;
+							note = row->notes.getElement(k);
+						}
+						actionLogger.closeAction(ActionType::NOTE_EDIT);
+					}
 				}
 			}
 		}

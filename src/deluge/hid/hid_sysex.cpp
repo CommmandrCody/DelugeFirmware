@@ -24,13 +24,15 @@
 #include "io/midi/midi_follow.h" // Chroma (1.3.155): MIDI Follow settings from a host
 #include "io/midi/sysex.h"
 #include "memory/general_memory_allocator.h"
-#include "model/clip/clip_minder.h"                  // Chroma (0x4E 11): SONG first, from inside a clip
-#include "model/clip/instrument_clip.h"              // Chroma (0x48): keyboardState.currentLayout
-#include "model/drum/midi_drum.h"                    // Chroma (0x58): a MIDI row's channel and note
-#include "model/drum/non_audio_drum.h"               // Chroma (0x58): a gate row's channel
-#include "model/instrument/kit.h"                    // Chroma (0x55): the kit's selected row
-#include "model/instrument/midi_instrument.h"        // Chroma (0x49): channelSuffix, MIDI only
-#include "model/instrument/non_audio_instrument.h"   // Chroma (0x49): getChannel(), MIDI and CV
+#include "model/clip/clip_minder.h"                // Chroma (0x4E 11): SONG first, from inside a clip
+#include "model/clip/instrument_clip.h"            // Chroma (0x48): keyboardState.currentLayout
+#include "model/drum/midi_drum.h"                  // Chroma (0x58): a MIDI row's channel and note
+#include "model/drum/non_audio_drum.h"             // Chroma (0x58): a gate row's channel
+#include "model/instrument/kit.h"                  // Chroma (0x55): the kit's selected row
+#include "model/instrument/midi_instrument.h"      // Chroma (0x49): channelSuffix, MIDI only
+#include "model/instrument/non_audio_instrument.h" // Chroma (0x49): getChannel(), MIDI and CV
+#include "model/note/note.h"                       // Chroma (1.3.160): step velocities
+#include "model/note/note_row.h"
 #include "model/output.h"                            // Chroma (0x49): the track list - name, colour, usbRouting
 #include "model/sample/sample.h"                     // Chroma (0x55): length, rate
 #include "model/sample/sample_holder_for_voice.h"    // Chroma (0x55): start, end, loop
@@ -2474,12 +2476,13 @@ void HIDSysex::sendClipStatesIfChanged(bool force) {
 //   zoom       ticks per pad (the Deluge's xZoom for Clip view), 28 bits as 4 x 7, high first
 //   scroll     the tick at the grid's left edge, 28 bits
 //   barLength  ticks per bar, 28 bits - a host says 1/16 when barLength / zoom is 16
+//   then (1.3.160) 8 x 16 velocities: the note starting on each step pad, bottom row first; 0 where none starts
 // Cody, 2026-12-01: "the note names and zoom level should be indicated in this view".
 void HIDSysex::sendClipGridIfChanged(bool force) {
 	if (lastHidCable == nullptr) {
 		return;
 	}
-	uint8_t msg[7 + 1 + kDisplayHeight + 12 + 1];
+	uint8_t msg[7 + 1 + kDisplayHeight + 12 + kDisplayHeight * kDisplayWidth + 1];
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -2517,6 +2520,34 @@ void HIDSysex::sendClipGridIfChanged(bool force) {
 		put28(currentSong->xZoom[NAVIGATION_CLIP]);
 		put28((uint32_t)((scroll < 0) ? 0 : scroll));
 		put28(currentSong->getBarLength());
+		// 1.3.160: THE VELOCITY OF THE NOTE THAT STARTS on each visible step pad, 8 rows x 16, bottom row first; 0 for
+		// a pad where no note starts (empty, or a note's tail). Cody, 2026-12-01: "can we have the velocity of the note
+		// reported in the step in a smaller font below the note name".
+		const uint32_t zoom = currentSong->xZoom[NAVIGATION_CLIP];
+		const int32_t left = (scroll < 0) ? 0 : scroll;
+		for (int32_t y = 0; y < kDisplayHeight; y++) {
+			uint8_t vel[kDisplayWidth] = {0};
+			NoteRow* row = (zoom > 0) ? ic->getNoteRowOnScreen(y, currentSong) : nullptr;
+			if (row != nullptr) {
+				const int32_t count = row->notes.getNumElements();
+				for (int32_t k = 0; k < count; k++) {
+					Note* note = row->notes.getElement(k);
+					if (note == nullptr || note->pos < left) {
+						continue;
+					}
+					const int32_t x = (note->pos - left) / (int32_t)zoom;
+					if (x >= kDisplayWidth) {
+						break; // the vector is in time order: nothing further is on screen
+					}
+					if (note->velocity > vel[x]) {
+						vel[x] = note->velocity;
+					}
+				}
+			}
+			for (int32_t x = 0; x < kDisplayWidth; x++) {
+				put(vel[x]);
+			}
+		}
 	}
 	static uint32_t lastHash = 0;
 	static bool everSent = false;

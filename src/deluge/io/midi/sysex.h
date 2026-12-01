@@ -83,6 +83,7 @@ enum SysexCommands : uint8_t {
 	SampleState = 0x55,     // Chroma: outbound - the sample in focus: file, repeat mode, start, end and loop.
 	HeldChord = 0x57,       // Chroma: outbound - the chord being held on the keyboard, named as the display names it.
 	MidiInputs = 0x5D,      // Chroma: outbound - the MIDI channel each track listens on (its learned input).
+	TrackLevels = 0x60, // Chroma: outbound - each track's LEVEL (0-50), meter and trim, and the MAIN meter (1.3.163).
 	ClipGrid = 0x5F,   // Chroma: outbound - Clip view: each row's note, the zoom, the scroll, the bar length (1.3.159).
 	ClipStates = 0x5C, // Chroma: outbound - the song's session clips: track, active, armed, soloing (1.3.157).
 	TrackSends = 0x5A, // Chroma: outbound - each track's reverb send, 0-50 as its menu shows it (1.3.156).

@@ -164,6 +164,8 @@ int32_t cpuDireness = 0;
 // Chroma (0x5B, 1.3.127): running counts for a host's health report. Only counted up here.
 uint32_t healthCulls = 0;   ///< renders in which voices were cut for lack of time
 uint32_t healthClipped = 0; ///< output samples that hit the converter's ceiling, either channel
+uint32_t mainMeterPeak =
+    0; ///< Chroma (1.3.163): the MAIN meter - the loudest output sample, read and cleared by HIDSysex
 uint32_t timeDirenessChanged;
 uint32_t timeThereWasLastSomeReverb = 0x8FFFFFFF;
 int32_t numSamplesLastTime = 0;
@@ -1405,6 +1407,12 @@ bool doSomeOutputting() {
 			const int32_t outR = outputBufferForResampling[numSamplesOutputted].r;
 			if (outL == INT32_MAX || outL == INT32_MIN || outR == INT32_MAX || outR == INT32_MIN) {
 				healthClipped++;
+			}
+			const uint32_t aL = (outL < 0) ? (uint32_t)(-(int64_t)outL) : (uint32_t)outL;
+			const uint32_t aR = (outR < 0) ? (uint32_t)(-(int64_t)outR) : (uint32_t)outR;
+			const uint32_t a = (aL > aR) ? aL : aR;
+			if (a > mainMeterPeak) {
+				mainMeterPeak = a;
 			}
 		}
 		if (!stemExport.processStarted || (stemExport.processStarted && !stemExport.renderOffline)) {

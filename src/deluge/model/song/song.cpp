@@ -2548,8 +2548,13 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 			// renders exactly as it always has.
 			const int32_t mixerGain = output->mixerGainQ30(anyMixerSolo);
 			const bool mixerScales = (mixerGain != (1 << 30)) && (numSamples <= SSI_TX_BUFFER_NUM_SAMPLES);
-			if (mixerScales) {
+			// METERING (1.3.163): the track's share of the mix is measured the same way it is scaled - the difference
+			// its render makes - so the mix is snapshotted before every track that fits, not only scaled ones.
+			const bool metered = numSamples <= SSI_TX_BUFFER_NUM_SAMPLES;
+			if (metered) {
 				memcpy(mixerMixBefore, mixRaw, numSamples * 2 * sizeof(int32_t));
+			}
+			if (mixerScales) {
 				memcpy(mixerReverbBefore, reverbBuffer, numSamples * sizeof(int32_t));
 			}
 
@@ -2565,6 +2570,19 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 					const int64_t share = (int64_t)reverbBuffer[s] - mixerReverbBefore[s];
 					reverbBuffer[s] = mixerReverbBefore[s] + (int32_t)((share * mixerGain) >> 30);
 				}
+			}
+			// The track's meter: its loudest added sample, after its fader, mute and solo - what it puts in the mix.
+			if (metered) {
+				uint32_t pk = output->meterPeak;
+				for (uint32_t s = 0; s < numSamples * 2; s++) {
+					const int64_t d = (int64_t)mixRaw[s] - mixerMixBefore[s];
+					const uint64_t a = (uint64_t)((d < 0) ? -d : d);
+					const uint32_t a32 = (a > 0xffffffffu) ? 0xffffffffu : (uint32_t)a;
+					if (a32 > pk) {
+						pk = a32;
+					}
+				}
+				output->meterPeak = pk;
 			}
 			// The USB copy is taken AFTER the fader (1.3.133): mute, solo and level reach the USB channel as they reach
 			// the mix. Cody, 2026-11-25: "I tried to solo tracks sent to USB and set levels and they only affect the

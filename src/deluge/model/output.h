@@ -101,6 +101,9 @@ public:
 	/// song. At their defaults they do no work and change nothing.
 	static constexpr uint8_t kMixerUnity = 127; ///< 0 dB. The fader only attenuates, so it cannot clip a mix.
 	uint8_t mixerLevel = kMixerUnity;
+	// Chroma (1.3.163): the loudest sample this track added to the mix since a host last read it (internal scale, full
+	// scale 2^23 - the output shifts left by 8). Written by the audio render, read and cleared by HIDSysex.
+	uint32_t meterPeak = 0;
 	bool mixerMute = false;
 	bool mixerSolo = false;
 	/// What this track is multiplied by, as Q30 (1 << 30 is unity). A squared taper, so the top of the fader

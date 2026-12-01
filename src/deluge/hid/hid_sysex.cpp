@@ -164,6 +164,7 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 		sendTrackSendsIfChanged(true);
 		sendClipStatesIfChanged(true);
 		sendClipGridIfChanged(true);
+		sendTrackLevelsIfChanged(true);
 		return;
 	}
 	// first three bytes are already used, next is command
@@ -2587,6 +2588,91 @@ void HIDSysex::sendClipGridIfChanged(bool force) {
 	lastHidCable->sendSysex(msg, i);
 }
 
+// Chroma (0x60, 1.3.163): EACH TRACK'S LEVEL AND METER, and the MAIN meter.
+//
+//   F0 00 21 7B 01 02 60 <count> count x (<level> <meterHi> <meterLo> <trim>) <mainHi> <mainLo> F7
+//
+//   level  the track's own LEVEL as the Deluge shows it, 0-50 (a synth's VOLUME, a kit's or audio track's volume);
+//          7F none (MIDI, CV, or no clip to read)
+//   meter  14 bits: the loudest sample the track added to the mix since the last report, after its level, mute and
+//          solo; 16384 would be full scale (0 dBFS at the output), 16383 is at or over it
+//   trim   the old extra mixer stage (Output::mixerLevel, 127 unity) - shown by a host only when it is not at unity
+//   main   14 bits, the same for the Deluge's output
+// Read and cleared every check (10 a second); sent when anything changed. Cody, 2026-12-01: "the level of the patch ...
+// and the level of it in the mixer are not the same", "I want metering on each track".
+static int32_t trackLevelOf(Output* output) {
+	if (output == nullptr || output->getActiveClip() == nullptr) {
+		return -1;
+	}
+	ParamManager* pm = &output->getActiveClip()->paramManager;
+	if (!pm->containsAnyMainParamCollections()) {
+		return -1;
+	}
+	if (output->type == OutputType::SYNTH) {
+		return computeCurrentValueForStandardMenuItem(
+		    pm->getPatchedParamSet()->getValue(deluge::modulation::params::GLOBAL_VOLUME_POST_FX));
+	}
+	if (output->type == OutputType::KIT || output->type == OutputType::AUDIO) {
+		return computeCurrentValueForStandardMenuItem(
+		    pm->getUnpatchedParamSet()->getValue(deluge::modulation::params::UNPATCHED_VOLUME));
+	}
+	return -1;
+}
+
+void HIDSysex::sendTrackLevelsIfChanged(bool force) {
+	if (lastHidCable == nullptr) {
+		return;
+	}
+	constexpr int32_t kMaxTracks = 24;
+	uint8_t msg[7 + 1 + kMaxTracks * 4 + 2 + 1];
+	int32_t i = 0;
+	msg[i++] = 0xf0;
+	msg[i++] = 0x00;
+	msg[i++] = 0x21;
+	msg[i++] = 0x7b;
+	msg[i++] = 0x01;
+	msg[i++] = 0x02;
+	msg[i++] = SysEx::SysexCommands::TrackLevels;
+	const int32_t countAt = i++;
+	uint32_t hash = 2166136261u;
+	auto put = [&](uint8_t b) {
+		msg[i++] = b & 0x7f;
+		hash = (hash ^ b) * 16777619u;
+	};
+	int32_t n = 0;
+	if (currentSong != nullptr) {
+		for (Output* output = currentSong->firstOutput; output != nullptr && n < kMaxTracks;
+		     output = output->next, n++) {
+			const int32_t lv = trackLevelOf(output);
+			put((lv < 0) ? 0x7f : (uint8_t)((lv > kMaxMenuValue) ? kMaxMenuValue : lv));
+			const uint32_t pk = output->meterPeak;
+			output->meterPeak = 0;
+			const uint32_t m = ((pk >> 9) > 16383) ? 16383 : (pk >> 9);
+			put((uint8_t)(m >> 7));
+			put((uint8_t)(m & 0x7f));
+			put(output->mixerLevel & 0x7f);
+		}
+	}
+	msg[countAt] = (uint8_t)n;
+	hash = (hash ^ (uint8_t)n) * 16777619u;
+	{
+		const uint32_t pk = AudioEngine::mainMeterPeak;
+		AudioEngine::mainMeterPeak = 0;
+		const uint32_t m = ((pk >> 17) > 16383) ? 16383 : (pk >> 17);
+		put((uint8_t)(m >> 7));
+		put((uint8_t)(m & 0x7f));
+	}
+	static uint32_t lastHash = 0;
+	static bool everSent = false;
+	if (!force && everSent && hash == lastHash) {
+		return;
+	}
+	lastHash = hash;
+	everSent = true;
+	msg[i++] = 0xf7;
+	lastHidCable->sendSysex(msg, i);
+}
+
 // The 14-bit hash a host names a Features setting by: FNV-1a over the name it is stored under on the card.
 // Positions in the settings enum move between firmware builds; the stored name does not.
 static uint16_t settingNameHash(std::string_view name) {
@@ -3643,6 +3729,47 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 				}
 			}
 		}
+		else if (what == 26) {
+			// A TRACK'S LEVEL (1.3.163), 0-50 as the Deluge shows it - its own LEVEL, the patch's volume on a synth,
+			// the kit's or audio track's volume - addressed like a mixer command, set as turning it on the Deluge does;
+			// reported back in 0x60. The mixer's fader in a host is this, not a second stage.
+			Output* output = (currentSong != nullptr) ? currentSong->firstOutput : nullptr;
+			for (uint8_t n = 0; output != nullptr && n < a; n++) {
+				output = output->next;
+			}
+			if (output == nullptr) {
+				result = 1;
+			}
+			else {
+				uint32_t h = 2166136261u;
+				const char* name = output->name.get();
+				for (int32_t k = 0; name != nullptr && name[k] != 0 && k < 12; k++) {
+					const uint8_t c = (uint8_t)name[k] & 0x7f;
+					h = (h ^ ((c >= 32) ? c : '?')) * 16777619u;
+				}
+				if ((uint8_t)((h ^ (h >> 7) ^ (h >> 14) ^ (h >> 21)) & 0x7f) != b) {
+					result = 2;
+				}
+				else if (value > kMaxMenuValue || trackLevelOf(output) < 0 || output->toModControllable() == nullptr) {
+					result = 3;
+				}
+				else {
+					Clip* clip = output->getActiveClip();
+					char modelStackMemory[MODEL_STACK_MAX_SIZE];
+					ModelStackWithThreeMainThings* stack = setupModelStackWithThreeMainThingsButNoNoteRow(
+					    modelStackMemory, currentSong, output->toModControllable(), clip, &clip->paramManager);
+					ModelStackWithAutoParam* param =
+					    (output->type == OutputType::SYNTH)
+					        ? stack->getPatchedAutoParamFromId(deluge::modulation::params::GLOBAL_VOLUME_POST_FX)
+					        : stack->getUnpatchedAutoParamFromId(deluge::modulation::params::UNPATCHED_VOLUME);
+					if (param != nullptr && param->autoParam != nullptr) {
+						param->autoParam->setCurrentValueInResponseToUserInput(
+						    computeFinalValueForStandardMenuItem(value), param);
+						result = 0;
+					}
+				}
+			}
+		}
 		else if (what == 10) {
 			// PLAY OR STOP (1.3.143). Cody, 2026-11-27: "I want a play pause button in the tool at the top". 1 play,
 			// 0 stop - never a toggle, so a repeated message or a press on the Deluge itself in between cannot turn it
@@ -3983,6 +4110,7 @@ void HIDSysex::routine() {
 	sendTrackSendsIfChanged();      // a reverb send turned on the Deluge redraws nothing a host can count on
 	sendClipStatesIfChanged();      // a clip launched, armed or stopped (by a pad, a MIDI command or the launch point)
 	sendClipGridIfChanged();        // Clip view scrolled or zoomed, or left
+	sendTrackLevelsIfChanged();     // levels and meters, ten times a second while anything moves
 }
 
 static int32_t buildPadFrame(uint8_t* raw) {

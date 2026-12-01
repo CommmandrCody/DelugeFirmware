@@ -214,6 +214,7 @@ extern uint32_t i2sRXBufferPos;
 extern int32_t cpuDireness;
 extern uint32_t healthCulls;   // Chroma (0x5B)
 extern uint32_t healthClipped; // Chroma (0x5B)
+extern uint32_t mainMeterPeak; // Chroma (1.3.163): the loudest output sample since a host last read it, 2^31 full scale
 extern InputMonitoringMode inputMonitoringMode;
 extern bool audioRoutineLocked;
 extern bool routineBeenCalled;

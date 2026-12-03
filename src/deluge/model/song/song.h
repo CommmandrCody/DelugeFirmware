@@ -404,6 +404,7 @@ public:
 	float reverbDamp;
 	float reverbWidth;
 	int32_t reverbPan;
+	uint8_t reverbReturn = 50; // Chroma (1.3.164): the reverb's return level, 0-50, 50 unity
 	int32_t reverbSidechainVolume;
 	int32_t reverbSidechainShape;
 	int32_t reverbSidechainAttack;

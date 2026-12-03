@@ -135,6 +135,7 @@ PLACE_INTERNAL_FRUNK SideChain reverbSidechain{};
 int32_t reverbSidechainVolume;
 int32_t reverbSidechainShape;
 int32_t reverbPan = 0;
+uint8_t reverbReturn = kMaxMenuValue; // Chroma (1.3.164): 50 = unity, the Deluge as it always was
 
 int32_t reverbSidechainVolumeInEffect; // Active right now - possibly overridden by the sound with the most reverb
 int32_t reverbSidechainShapeInEffect;
@@ -1046,6 +1047,12 @@ void renderReverb(size_t numSamples) {
 		int32_t positivePatchedValue =
 		    multiply_32x32_rshift32(sidechainOutput, reverbSidechainVolumeInEffect) + 0x20000000;
 		int32_t reverbOutputVolume = (positivePatchedValue >> 15) * (positivePatchedValue >> 14);
+		// THE RETURN (1.3.164): the shared reverb's own level into the mix, a square law like the Deluge's levels;
+		// at 50 (unity) nothing changes.
+		if (reverbReturn < kMaxMenuValue) {
+			reverbOutputVolume = (int32_t)(((int64_t)reverbOutputVolume * reverbReturn * reverbReturn)
+			                               / (kMaxMenuValue * kMaxMenuValue));
+		}
 
 		// Reverb panning
 		bool thisDoPanning = (renderInStereo && shouldDoPanning(reverbPan, &reverbAmplitudeL, &reverbAmplitudeR));
@@ -1686,6 +1693,7 @@ void getReverbParamsFromSong(Song* song) {
 	reverb.setDamping(song->reverbDamp);
 	reverb.setWidth(song->reverbWidth);
 	reverbPan = song->reverbPan;
+	reverbReturn = song->reverbReturn;
 	reverbSidechainVolume = song->reverbSidechainVolume;
 	reverbSidechainShape = song->reverbSidechainShape;
 	reverbSidechain.attack = song->reverbSidechainAttack;

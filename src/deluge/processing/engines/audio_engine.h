@@ -228,6 +228,7 @@ extern SoundDrum* sampleForPreview;
 extern int32_t reverbSidechainVolume;
 extern int32_t reverbSidechainShape;
 extern int32_t reverbPan;
+extern uint8_t reverbReturn; // Chroma (1.3.164): the shared reverb's return level, 0-50, 50 unity
 extern SampleRecorder* firstRecorder;
 extern Metronome metronome;
 extern RMSFeedbackCompressor mastercompressor;

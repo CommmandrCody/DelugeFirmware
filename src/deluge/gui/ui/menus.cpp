@@ -177,6 +177,7 @@
 #include "gui/menu_item/reverb/lpf.h"
 #include "gui/menu_item/reverb/model.h"
 #include "gui/menu_item/reverb/pan.h"
+#include "gui/menu_item/reverb/return_level.h"
 #include "gui/menu_item/reverb/room_size.h"
 #include "gui/menu_item/reverb/sidechain/shape.h"
 #include "gui/menu_item/reverb/sidechain/volume.h"
@@ -604,11 +605,13 @@ PLACE_SDRAM_BSS reverb::Pan reverbPanMenu{STRING_FOR_PAN, STRING_FOR_REVERB_PAN}
 PLACE_SDRAM_BSS reverb::Model reverbModelMenu{STRING_FOR_MODEL};
 PLACE_SDRAM_BSS reverb::HPF reverbHPFMenu{STRING_FOR_HPF};
 PLACE_SDRAM_BSS reverb::LPF reverbLPFMenu{STRING_FOR_LPF};
+PLACE_SDRAM_BSS reverb::ReturnLevel reverbReturnMenu{STRING_FOR_VOLUME_LEVEL}; // Chroma (1.3.164): the return
 
 PLACE_SDRAM_BSS HorizontalMenu reverbMenu{
     STRING_FOR_REVERB,
     {
         &reverbAmountMenu,
+        &reverbReturnMenu,
         &reverbRoomSizeMenu,
         &reverbDampingMenu,
         &reverbWidthMenu,
@@ -621,8 +624,8 @@ PLACE_SDRAM_BSS HorizontalMenu reverbMenu{
 };
 PLACE_SDRAM_BSS HorizontalMenu reverbMenuWithoutSidechain{
     STRING_FOR_REVERB,
-    {&reverbAmountMenu, &reverbRoomSizeMenu, &reverbDampingMenu, &reverbWidthMenu, &reverbModelMenu, &reverbPanMenu,
-     &reverbHPFMenu, &reverbLPFMenu},
+    {&reverbAmountMenu, &reverbReturnMenu, &reverbRoomSizeMenu, &reverbDampingMenu, &reverbWidthMenu, &reverbModelMenu,
+     &reverbPanMenu, &reverbHPFMenu, &reverbLPFMenu},
 };
 PLACE_SDRAM_BSS HorizontalMenuGroup reverbMenuGroup{{&reverbMenuWithoutSidechain, &reverbSidechainMenu}};
 

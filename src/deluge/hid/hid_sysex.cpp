@@ -2344,7 +2344,7 @@ void HIDSysex::sendTrackSendsIfChanged(bool force) {
 		return;
 	}
 	constexpr int32_t kMaxTracks = 24;
-	uint8_t msg[7 + 1 + kMaxTracks + 1];
+	uint8_t msg[7 + 1 + kMaxTracks + 2 + 1];
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -2379,6 +2379,10 @@ void HIDSysex::sendTrackSendsIfChanged(bool force) {
 		}
 		msg[i++] = s;
 		hash = (hash ^ s) * 16777619u;
+		// 1.3.164: then THE REVERB'S RETURN, 0-50 (50 unity).
+		const uint8_t ret = (AudioEngine::reverbReturn > kMaxMenuValue) ? kMaxMenuValue : AudioEngine::reverbReturn;
+		msg[i++] = ret;
+		hash = (hash ^ ret) * 16777619u;
 	}
 	static uint32_t lastHash = 0;
 	static bool everSent = false;
@@ -3768,6 +3772,15 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 						result = 0;
 					}
 				}
+			}
+		}
+		else if (what == 27) {
+			// THE REVERB'S RETURN (1.3.164), 0-50, 50 unity: how loud the shared reverb comes back into the mix. Saved
+			// with the song; on the Deluge: the reverb menu's VOLUME. Reported at the end of 0x5A.
+			if (value <= kMaxMenuValue) {
+				AudioEngine::reverbReturn = value;
+				result = 0;
+				sendsChanged = true;
 			}
 		}
 		else if (what == 10) {

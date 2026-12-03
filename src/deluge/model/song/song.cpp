@@ -184,6 +184,7 @@ Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
 	reverbLPF = (float)50 / 50;
 	reverbWidth = 1;
 	reverbPan = 0;
+	reverbReturn = 50;
 	reverbSidechainVolume = getParamFromUserValue(params::STATIC_SIDECHAIN_VOLUME, -1);
 	reverbSidechainShape = -601295438;
 	reverbSidechainSync = SYNC_LEVEL_8TH;
@@ -1261,6 +1262,9 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("hpf", hpf);
 	writer.writeAttribute("lpf", lpf);
 	writer.writeAttribute("pan", AudioEngine::reverbPan);
+	if (AudioEngine::reverbReturn != 50) {
+		writer.writeAttribute("returnLevel", AudioEngine::reverbReturn); // Chroma (1.3.164); older firmware skips it
+	}
 	writer.writeAttribute("model", util::to_underlying(model));
 	writer.writeOpeningTagEnd();
 
@@ -1486,6 +1490,11 @@ Error Song::readFromFile(Deserializer& reader) {
 					else if (!strcmp(tagName, "pan")) {
 						reverbPan = reader.readTagOrAttributeValueInt();
 						reader.exitTag("pan");
+					}
+					else if (!strcmp(tagName, "returnLevel")) {
+						const int32_t r = reader.readTagOrAttributeValueInt();
+						reverbReturn = (uint8_t)((r < 0) ? 0 : ((r > 50) ? 50 : r));
+						reader.exitTag("returnLevel");
 					}
 					else if (!strcmp(tagName, "compressor")) {
 						reader.match('{');

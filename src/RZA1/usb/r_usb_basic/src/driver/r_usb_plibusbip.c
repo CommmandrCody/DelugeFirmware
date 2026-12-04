@@ -873,6 +873,12 @@ void usb_pstd_data_end(uint16_t pipe, uint16_t status)
 
 void usbReceiveComplete(int ip, int deviceNum, int tranlen);
 
+/* 1.3.166 experiment: the MIDI receive handler's wait, measured and capped (see below). */
+volatile uint32_t usbMidiRxSpinCap  = 0xFFFFu;
+volatile uint32_t usbMidiRxCount    = 0;
+volatile uint32_t usbMidiRxMaxSpin  = 0;
+volatile uint32_t usbMidiRxMaxTicks = 0;
+
 void usb_pstd_brdy_pipe_process_rohan_midi(uint16_t bitsts)
 {
 
@@ -892,16 +898,27 @@ void usb_pstd_brdy_pipe_process_rohan_midi(uint16_t bitsts)
     // Rohan originally removed this as "not needed", but if midi is coming faster than
     // we can handle it this is required to tell the host to retry.
     // With the pipe NAKed the host just retries until the poll routine re-arms
+    const uint16_t rxStart = *TCNT[TIMER_SYSTEM_SUPERFAST]; // 1.3.166 experiment: how long this handler takes
     usb_cstd_set_nak_fast_rohan(pipe);
 
     // A packet mid-transaction when NAK was written above still completes and lands in the FIFO. In case that's
     // happening let's read until the pipes empty
-    for (uint32_t n = 0; n < 0xFFFFu; n++)
+    // 1.3.166 EXPERIMENT (2026-12-03): any MIDI the computer sends the Deluge corrupts the USB audio it is sending the
+    // Deluge at the same moment (frames all arrive, samples wrong; MIDI the Deluge sends is harmless). Suspect: this
+    // wait hammers the USB module's registers while the return's DMA reads through it. usbMidiRxSpinCap is the
+    // number of reads allowed (0xFFFF as before; set by 0x4E 28) and the longest wait is counted for 0x5B.
+    uint32_t n;
+    for (n = 0; n < usbMidiRxSpinCap; n++)
     {
         if (!(hw_usb_read_pipectr(USB_NULL, pipe) & USB_PBUSY))
         {
             break;
         }
+    }
+    usbMidiRxCount++;
+    if (n > usbMidiRxMaxSpin)
+    {
+        usbMidiRxMaxSpin = n;
     }
 
     uint16_t end_flag = usb_read_data_fast_rohan(pipe); // Reads the armed packet into receiveData
@@ -938,6 +955,11 @@ void usb_pstd_brdy_pipe_process_rohan_midi(uint16_t bitsts)
     connectedUSBMIDIDevices[0][0].numBytesReceived = total;
 
     connectedUSBMIDIDevices[0][0].currentlyWaitingToReceive = 0; // Take note that we need to set up another receive
+    const uint16_t rxTicks                                  = (uint16_t)(*TCNT[TIMER_SYSTEM_SUPERFAST] - rxStart);
+    if (rxTicks > usbMidiRxMaxTicks)
+    {
+        usbMidiRxMaxTicks = rxTicks;
+    }
 }
 
 /***********************************************************************************************************************

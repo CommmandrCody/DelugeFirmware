@@ -85,6 +85,10 @@ static uint32_t brightnessSaveAt = 0;
 // 1.3.143: a host asked to play (1) or stop (0); routine() presses PLAY if the Deluge is not already there. -1:
 // nothing.
 static int8_t transportOwed = -1;
+// 1.3.166 EXPERIMENT: the USB MIDI receive handler's wait (r_usb_plibusbip.c), capped by 0x4E 28 and reported in 0x5B.
+extern "C" {
+extern volatile uint32_t usbMidiRxSpinCap, usbMidiRxCount, usbMidiRxMaxSpin, usbMidiRxMaxTicks;
+}
 // 1.3.165: a host said hello (the bare handshake); routine() pushes the full state, outside the USB MIDI task.
 static bool helloOwed = false;
 // 1.3.165: a host renewed the display lease; routine() sends the screen (and its piggybacked checks).
@@ -1604,7 +1608,7 @@ void HIDSysex::sendHealthIfDue(bool force) {
 		return; // not sent, so not remembered: the counts carry over to the next one
 	}
 
-	uint8_t msg[128]; // 1.3.144-146: the sync and receive-path fields after the reverb pair
+	uint8_t msg[160]; // 1.3.144-146: the sync and receive-path fields after the reverb pair; 1.3.166 the MIDI wait
 	int32_t i = 0;
 	msg[i++] = 0xf0;
 	msg[i++] = 0x00;
@@ -1732,6 +1736,14 @@ void HIDSysex::sendHealthIfDue(bool force) {
 		put21(health.rxFifoSelect); // 1.3.146
 		put21(health.rxFifoControl);
 		put21(health.rxDmaStatus & 0x1fffffu);
+		// 1.3.166 EXPERIMENT: MIDI packets received ever, the longest receive-handler wait (register reads) and the
+		// longest handler (29.6 ns ticks) since the last report, and the wait's cap. Appended: older hosts read past.
+		put21(usbMidiRxCount);
+		put21(usbMidiRxMaxSpin);
+		put21(usbMidiRxMaxTicks);
+		put21(usbMidiRxSpinCap);
+		usbMidiRxMaxSpin = 0;
+		usbMidiRxMaxTicks = 0;
 	}
 	msg[i++] = 0xf7;
 
@@ -3711,6 +3723,16 @@ void HIDSysex::receiveMixerSet(MIDICable& cable, uint8_t* data, int32_t len) {
 						result = 0;
 					}
 				}
+			}
+		}
+		else if (what == 28) {
+			// 1.3.166 EXPERIMENT, not for the app: how long the USB MIDI receive handler may wait for its pipe to go
+			// quiet. 0 as before (65,535 reads), 1 no wait, 2 at most 64 reads. Not saved: a restart puts it back.
+			if (value <= 2) {
+				usbMidiRxSpinCap = (value == 0) ? 0xFFFFu : (value == 1) ? 0u : 64u;
+				usbMidiRxMaxSpin = 0;
+				usbMidiRxMaxTicks = 0;
+				result = 0;
 			}
 		}
 		else if (what == 27) {

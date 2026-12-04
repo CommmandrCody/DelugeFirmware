@@ -85,6 +85,10 @@ static uint32_t brightnessSaveAt = 0;
 // 1.3.143: a host asked to play (1) or stop (0); routine() presses PLAY if the Deluge is not already there. -1:
 // nothing.
 static int8_t transportOwed = -1;
+// 1.3.165: a host said hello (the bare handshake); routine() pushes the full state, outside the USB MIDI task.
+static bool helloOwed = false;
+// 1.3.165: a host renewed the display lease; routine() sends the screen (and its piggybacked checks).
+static bool displayOwed = false;
 
 // Forward-declared: the resync handler below re-pushes the current view directly, and the table that
 // maps a UIType to its slug is defined further down with the rest of the view code.
@@ -94,77 +98,12 @@ static void requestPads(bool subscribe); // 1.3.134: the pad request only record
 void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 	lastHidCable = &cable;
 	if (len < 3) {
-		// Chroma RESYNC: the bare handshake (the bridge sends it on connect + every ~5s). Push the CURRENT
-		// global key+scale (no notes) so the CT snaps into sync immediately and can't sit stale. Harmless if
-		// there's no song yet.
-		if (currentSong != nullptr) {
-			sendChordState((uint8_t)(((currentSong->key.rootNote % 12) + 12) % 12), nullptr, 0, "", 0, 0,
-			               (uint8_t)currentSong->getCurrentScale());
-		}
-		// Also re-push the current on-screen view so a just-connected Companion's Learn tab syncs at once.
-		//
-		// This used to clear lastSentView and call sendActiveViewIfChanged(), which ALSO reset
-		// fxContextSent - and the bridge sends this handshake every ~5 seconds, not just on connect.
-		// So every five seconds, untouched, the Deluge announced its real view and then announced "fx"
-		// again the moment anything polled the knobs:
-		//
-		//     17:54:45  changed -> instrument_clip
-		//     17:54:45  changed -> fx
-		//     17:54:50  changed -> instrument_clip
-		//     17:54:50  changed -> fx
-		//
-		// A host that follows the view was being walked between two pages twice a minute while the
-		// instrument sat still. The firmware cannot tell a new host from a keepalive, so it must not
-		// treat every handshake as a fresh connection.
-		//
-		// Re-push the view DIRECTLY instead: the host gets its sync, the de-dupe survives, and the fx
-		// context stays armed until a REAL view change re-arms it.
-		{
-			UI* ui = getCurrentUI();
-			const char* slug = viewSlug(ui ? ui->getUIType() : UIType::NONE);
-			if (slug != nullptr) {
-				sendActiveView(slug);
-			}
-		}
-		// ...and the gold knobs as they currently stand. A host that connected after the Deluge booted
-		// has never seen a knob move and would otherwise draw nothing until someone touched one.
-		pushGoldKnobs();
-		sendTransportIfChanged(true); // a host that connects mid-song must not be blank until the next beat
-		// ...and which keyboard, in what key, showing which notes. Same reason, and the report that
-		// produced it: "it didn't draw - I toggled to piano roll and back and it showed". The push is
-		// de-duped, so a host that connects while the instrument sits still is told nothing until
-		// something happens to change. A state signal has to go in the hello as well as on change.
-		sendKeyboardStateIfChanged(true);
-		// ...and which tracks exist and where they go. Same reason again: a host that connects to a
-		// song already loaded has nothing to draw until a track changes, which may be never.
-		sendTrackStateIfChanged(true);
-		// ...and the menu it has open, or that none is. Same reason as every line above.
-		sendMenuContextIfChanged(true);
-		// ...and the sound in focus, or that there is none.
-		sendSoundStateIfChanged(true);
-		// ...and the device's own state: current track, pad brightness and the Features settings.
-		sendDeviceStateIfChanged(true);
-		// ...and the front panel: which button lights are on.
-		sendPanelStateIfChanged(true);
-		// ...and which note each pad plays, or that the pads play none.
-		sendPadNotesIfChanged(true);
-		// ...and the velocity each pad plays at, where position decides it.
-		sendPadVelocitiesIfChanged(true);
-		// ...and what the keyboard's sidebar columns are.
-		sendKeyboardColumnsIfChanged(true);
-		// ...and the sample the sound in focus plays, or that there is none.
-		sendSampleStateIfChanged(true);
-		// ...and whether the USB audio stream is really sending.
-		sendHealthIfDue(true);
-		// ...and the chord being held, or that there is none.
-		sendHeldChordIfChanged(true);
-		sendKitRowsIfChanged(true);
-		sendEffectsIfChanged(true);
-		sendMidiInputsIfChanged(true);
-		sendTrackSendsIfChanged(true);
-		sendClipStatesIfChanged(true);
-		sendClipGridIfChanged(true);
-		sendTrackLevelsIfChanged(true);
+		// THE HELLO IS ONLY RECORDED HERE (1.3.165). This runs inside the "check usb midi" task, which holds the USB
+		// resource the USB audio stream task needs every millisecond - the 1.3.134 lesson again. Building and sending
+		// all two dozen reports here, on every ~5 s keepalive, broke the audio coming IN from the computer: measured
+		// 2026-12-03 with commander-probe sync, armed once 0 bad words in 30 s; re-armed every 5 s up to 22 bad and the
+		// round trip jumping ~440 frames; every 1 s 55 bad and a round trip up to 12,546 frames. routine() sends it.
+		helloOwed = true;
 		return;
 	}
 	// first three bytes are already used, next is command
@@ -229,7 +168,7 @@ void HIDSysex::requestOLEDDisplay(MIDICable& cable, uint8_t* data, int32_t len) 
 				    sizeof(uint8_t[OLED_MAIN_HEIGHT_PIXELS >> 3][OLED_MAIN_WIDTH_PIXELS]));
 			}
 		}
-		sendDisplayIfChanged();
+		displayOwed = true; // 1.3.165: sent by routine(), not here inside the USB MIDI task (see helloOwed)
 		if (force && display->have7SEG()) {
 			send7SegData(cable);
 		}
@@ -4089,6 +4028,84 @@ void HIDSysex::routine() {
 	}
 	if (lastHidCable == nullptr) {
 		return;
+	}
+	if (displayOwed) {
+		displayOwed = false;
+		sendDisplayIfChanged();
+	}
+	if (helloOwed) {
+		helloOwed = false;
+		// Chroma RESYNC: the bare handshake (the bridge sends it on connect + every ~5s). Push the CURRENT
+		// global key+scale (no notes) so the CT snaps into sync immediately and can't sit stale. Harmless if
+		// there's no song yet.
+		if (currentSong != nullptr) {
+			sendChordState((uint8_t)(((currentSong->key.rootNote % 12) + 12) % 12), nullptr, 0, "", 0, 0,
+			               (uint8_t)currentSong->getCurrentScale());
+		}
+		// Also re-push the current on-screen view so a just-connected Companion's Learn tab syncs at once.
+		//
+		// This used to clear lastSentView and call sendActiveViewIfChanged(), which ALSO reset
+		// fxContextSent - and the bridge sends this handshake every ~5 seconds, not just on connect.
+		// So every five seconds, untouched, the Deluge announced its real view and then announced "fx"
+		// again the moment anything polled the knobs:
+		//
+		//     17:54:45  changed -> instrument_clip
+		//     17:54:45  changed -> fx
+		//     17:54:50  changed -> instrument_clip
+		//     17:54:50  changed -> fx
+		//
+		// A host that follows the view was being walked between two pages twice a minute while the
+		// instrument sat still. The firmware cannot tell a new host from a keepalive, so it must not
+		// treat every handshake as a fresh connection.
+		//
+		// Re-push the view DIRECTLY instead: the host gets its sync, the de-dupe survives, and the fx
+		// context stays armed until a REAL view change re-arms it.
+		{
+			UI* ui = getCurrentUI();
+			const char* slug = viewSlug(ui ? ui->getUIType() : UIType::NONE);
+			if (slug != nullptr) {
+				sendActiveView(slug);
+			}
+		}
+		// ...and the gold knobs as they currently stand. A host that connected after the Deluge booted
+		// has never seen a knob move and would otherwise draw nothing until someone touched one.
+		pushGoldKnobs();
+		sendTransportIfChanged(true); // a host that connects mid-song must not be blank until the next beat
+		// ...and which keyboard, in what key, showing which notes. Same reason, and the report that
+		// produced it: "it didn't draw - I toggled to piano roll and back and it showed". The push is
+		// de-duped, so a host that connects while the instrument sits still is told nothing until
+		// something happens to change. A state signal has to go in the hello as well as on change.
+		sendKeyboardStateIfChanged(true);
+		// ...and which tracks exist and where they go. Same reason again: a host that connects to a
+		// song already loaded has nothing to draw until a track changes, which may be never.
+		sendTrackStateIfChanged(true);
+		// ...and the menu it has open, or that none is. Same reason as every line above.
+		sendMenuContextIfChanged(true);
+		// ...and the sound in focus, or that there is none.
+		sendSoundStateIfChanged(true);
+		// ...and the device's own state: current track, pad brightness and the Features settings.
+		sendDeviceStateIfChanged(true);
+		// ...and the front panel: which button lights are on.
+		sendPanelStateIfChanged(true);
+		// ...and which note each pad plays, or that the pads play none.
+		sendPadNotesIfChanged(true);
+		// ...and the velocity each pad plays at, where position decides it.
+		sendPadVelocitiesIfChanged(true);
+		// ...and what the keyboard's sidebar columns are.
+		sendKeyboardColumnsIfChanged(true);
+		// ...and the sample the sound in focus plays, or that there is none.
+		sendSampleStateIfChanged(true);
+		// ...and whether the USB audio stream is really sending.
+		sendHealthIfDue(true);
+		// ...and the chord being held, or that there is none.
+		sendHeldChordIfChanged(true);
+		sendKitRowsIfChanged(true);
+		sendEffectsIfChanged(true);
+		sendMidiInputsIfChanged(true);
+		sendTrackSendsIfChanged(true);
+		sendClipStatesIfChanged(true);
+		sendClipGridIfChanged(true);
+		sendTrackLevelsIfChanged(true);
 	}
 	const uint32_t now = AudioEngine::audioSampleTimer;
 	if (padSubscribed && (int32_t)(now - padLeaseUntil) > 0) {
